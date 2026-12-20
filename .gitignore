@@ -6,3 +6,6 @@ dist/
 .validation/
 
 .pkg-build.*/
+__pycache__/
+*.pyc
+*.trace/

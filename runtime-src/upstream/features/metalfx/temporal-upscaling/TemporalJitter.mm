@@ -1,0 +1,157 @@
+#include "common/native/SupportedBuild.h"
+#import "common/Notice.h"
+#include "common/native/CodePatch.h"
+#import "features/metalfx/MetalFX.h"
+#import "features/metalfx/ultra-performance/UltraPerformance.h"
+#include <algorithm>
+#include "ScalePolicy.h"
+#include "Material.h"
+#include <mach/mach.h>
+#include <mach-o/loader.h>
+#include <libkern/OSCacheControl.h>
+#include <array>
+#include <cstring>
+#include <mutex>
+#include <cmath>
+#include <map>
+
+// This build's Temporal values (BG3MFXBuild::Build); Root selects the build
+// before any feature installs.
+static const BG3MFXBuild::Build::TemporalSites &Native() { return BG3MFXBuild::Active().Temporal; }
+namespace Layout = BG3MFXBuild::Temporal::Layout;
+
+namespace {
+intptr_t gameSlide;
+template<class T> T read(const void *p, size_t offset) {
+    T value; memcpy(&value, static_cast<const char *>(p)+offset, sizeof value); return value;
+}
+float halton(unsigned index, unsigned base) {
+    float value=0, weight=1;
+    while (index) { weight/=base; value+=weight*(index%base); index/=base; }
+    return value;
+}
+// Inspect the native view's actual enabled FSR step, not a size heuristic.
+bool upscaledView(void *view) {
+    void **stages=read<void **>(view,Layout::ViewStages);
+    unsigned count=read<unsigned>(view,Layout::ViewStageCount);
+    if (!stages || count>256) return false;
+    for (unsigned i=0;i<count;++i) {
+        void *stage=stages[i];
+        if (!stage || read<uintptr_t>(stage,Layout::VTable)!=uintptr_t(Native().PostProcessStageVTable+gameSlide) || !read<uint8_t>(stage,Layout::Enabled)) continue;
+        void **steps=read<void **>(stage,Layout::StageSteps);
+        unsigned n=read<unsigned>(stage,Layout::StageStepCount);
+        if (!steps || n>256) return false;
+        for (unsigned j=0;j<n;++j)
+            if (steps[j] && read<uintptr_t>(steps[j],Layout::VTable)==uintptr_t(Native().FSRStepVTable+gameSlide))
+                return read<uint8_t>(steps[j],Layout::Enabled)!=0;
+    }
+    return false;
+}
+struct Choice {
+    void *frame=nullptr;
+    void *camera=nullptr;
+    uint64_t size=0;
+    uint32_t index=0;
+    unsigned phases=8;
+    bool own=false;
+    bool valid=false;
+    bool hair32=false;
+};
+// A view may ask for its projection several times in one frame. Freeze the
+// choice for that native frame, including a menu switch during CPU recording.
+std::mutex &lock() { static auto *m=new std::mutex; return *m; }
+std::map<void *,Choice> &choices() { static auto *m=new std::map<void *,Choice>; return *m; }
+}
+extern "C" uint64_t BG3MFXTemporalJitterSample(void *view, uint64_t original) {
+    if (!view) return original;
+    void *frame=read<void *>(view,Layout::ViewFrame), *camera=read<void *>(view,Layout::ViewCamera);
+    if (!frame || !camera) return original;
+    uint32_t index=read<uint32_t>(frame,Layout::FrameIndex)+read<uint32_t>(frame,Layout::FrameIndexOffset);
+    uint64_t size=read<uint64_t>(view,Layout::ViewSize);
+    std::lock_guard<std::mutex> hold(lock());
+    Choice &c=choices()[view];
+    if (!c.valid || c.frame!=frame || c.camera!=camera || c.index!=index || c.size!=size) {
+        c={frame,camera,size,index,8,false,true};
+        if (BG3MFXSelectedScalingMode()==3 && !read<uint8_t>(camera,Layout::CameraUnjittered) && upscaledView(view)) {
+            void *settings=*reinterpret_cast<void **>(Native().Settings+gameSlide);
+            unsigned quality=settings ? read<uint8_t>(settings,Layout::SettingsQuality) : 2;
+            material::activeView(quality, size, settings && read<uint8_t>(settings, 0x97) == 1);
+            if (quality < 4) {
+                c.phases = activePhasesFor(scaleFor(selectedProfile, quality));
+                c.own = true;
+            }
+            // Ultra Performance: about eight samples per output pixel at BG3's
+            // render scale (render size is output / scale).
+            else if (quality == BG3MFXUltraPerformanceQuality) {
+                float scale=BG3MFXUltraPerformanceScale();
+                c.phases=scale>1 ? std::clamp(unsigned(std::ceil(8*scale*scale)),8u,128u) : 8;
+                c.own=true;
+            }
+            // Cache the order alongside the period. All three hooks use this
+            // choice, including multiple reads while recording the same view.
+            c.hair32 = hairJitter::enabled(c.own, c.phases);
+        }
+        // Native views are recreated on transitions; bound CPU bookkeeping.
+        if (choices().size()>64) { Choice saved=c; choices().clear(); choices()[view]=saved; }
+    }
+    const Choice &chosen=choices()[view];
+    if (!chosen.own) return original;
+    const unsigned n=hairJitter::point(chosen.index, chosen.phases, chosen.hair32)+1;
+    float sample[2]={halton(n,2),halton(n,3)};
+    uint64_t bits; memcpy(&bits,sample,8); return bits;
+}
+
+static void writeIsland(uintptr_t stub, uintptr_t wrapper, uintptr_t resume) {
+    uint32_t code[]={0xa9bf47f0,0x100000d1,0x58000070,0xd61f0200,0xd503201f,0,0,
+        0xa8c147f0,0x14000000};
+    memcpy(code+5,&wrapper,8);
+    code[8]|=uint32_t((intptr_t(resume)-intptr_t(stub+32))/4)&0x03ffffff;
+    memcpy(reinterpret_cast<void *>(stub),code,sizeof code);
+}
+
+extern "C" void BG3MFXJitterProjection(), BG3MFXJitterCamera(), BG3MFXJitterVelocity();
+static BOOL installJitter(intptr_t slide, NSError **error) {
+    gameSlide=slide;
+    auto fail=[&](NSString *message) { if(error) *error=[NSError errorWithDomain:@"BG3MFXTemporalJitter" code:1 userInfo:@{NSLocalizedDescriptionKey:message}]; return NO; };
+    struct Site { uintptr_t address; uint32_t load; void (*wrapper)(); };
+    const auto &native=Native();
+    const Site sites[]={{native.ProjectionLoad,native.ProjectionLoadOriginal,BG3MFXJitterProjection},
+        {native.CameraLoad,native.CameraLoadOriginal,BG3MFXJitterCamera},{native.VelocityLoad,native.VelocityLoadOriginal,BG3MFXJitterVelocity}};
+    // Root has already checked the executable UUID. Validate all new
+    // sampling sites and the classifier's vtable methods before any mutation.
+    for (auto s:sites) if (*reinterpret_cast<uint32_t *>(s.address+slide)!=s.load)
+        return fail(@"Unsupported native jitter sampling instructions.");
+    if (*reinterpret_cast<uintptr_t *>(Native().PostProcessStageVTable+slide+Layout::ClassifierMethodSlot)!=uintptr_t(Native().PostProcessMethod+slide))
+        return fail(@"Unsupported native post-processing view layout.");
+    auto *header=reinterpret_cast<const mach_header_64 *>(BG3MFXBuild::ImageBase+slide);
+    uintptr_t island=BG3MFXHeaderPadding(header,slide,BG3MFXBuild::Islands::Temporal.bytes);
+    if (!island || header->sizeofcmds!=BG3MFXBuild::Active().HeaderCommandBytes || island!=uintptr_t(BG3MFXBuild::HeaderPadding+slide))
+        return fail(@"Unsupported native jitter header padding.");
+    std::vector<std::pair<uintptr_t,size_t>> ranges={{island,vm_page_size}};
+    for (unsigned i=0;i<3;++i) {
+        uintptr_t site=sites[i].address+slide, stub=island+BG3MFXBuild::Islands::Temporal.offset+i*Layout::JitterIslandStride;
+        if (!BG3MFXBranchReaches(site,stub) || !BG3MFXBranchReaches(stub+32,site+4))
+            return fail(@"Native jitter branch islands are out of range.");
+        ranges.push_back({site,4});
+    }
+    auto result=BG3MFXPatchCode(ranges,[&] {
+        for (unsigned i=0;i<3;++i) {
+            uintptr_t stub=island+BG3MFXBuild::Islands::Temporal.offset+i*Layout::JitterIslandStride, site=sites[i].address+slide;
+            // Preserve IP registers before entering the assembly wrapper. Its
+            // return restores them and branches to the instruction after the load.
+            writeIsland(stub,reinterpret_cast<uintptr_t>(sites[i].wrapper),site+4);
+        }
+        // Islands are complete before any site branches to them.
+        sys_icache_invalidate(reinterpret_cast<void *>(island),vm_page_size);
+        for (unsigned i=0;i<3;++i) {
+            uintptr_t site=sites[i].address+slide;
+            uint32_t branch=BG3MFXBranch(site,island+BG3MFXBuild::Islands::Temporal.offset+i*Layout::JitterIslandStride);
+            memcpy(reinterpret_cast<void *>(site),&branch,4);
+        }
+    });
+    if (result==BG3MFXCodePatchResult::NotWritable) return fail(@"Could not install native jitter sampling hooks.");
+    if (result==BG3MFXCodePatchResult::NotRestored) return fail(@"Could not restore native jitter code protection.");
+    return YES;
+}
+
+BOOL BG3MFXInstallTemporalJitter(intptr_t slide, NSError **error) { return installJitter(slide, error); }

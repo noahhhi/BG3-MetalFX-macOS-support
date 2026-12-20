@@ -1,109 +1,71 @@
-# BG3 MetalFX for macOS
+# BG3 MetalFX for macOS · v1.1.0
 
-<p align="center">
-  <a href="README.md">English</a> |
-  <a href="README.zh-CN.md">简体中文</a>
-</p>
+[简体中文](README.zh-CN.md) · [Download v1.1.0](https://github.com/noahhhi/BG3-MetalFX-macOS-support/releases/tag/v1.1.0) · [Measurements and build instructions](https://github.com/noahhhi/BG3-MetalFX-macOS-support/blob/v1.1.0/docs/validation.md)
 
-Native [MetalFX Temporal](https://developer.apple.com/documentation/metalfx) upscaling for the macOS Steam release of *Baldur's Gate 3* (AppID 1086940). It replaces the FSR 1.0 spatial upscale with Apple's temporal reconstruction, using the game's current HDR color, motion vectors, depth and camera jitter.
+Use **Options → Video → Upscaling → MetalFX** in the native macOS Steam version of *Baldur’s Gate 3*. Adjust the render scale from **34% to 100%** in one-point increments on supported configurations. At **100%**, MetalFX Temporal runs with equal input and output sizes for native-resolution anti-aliasing.
 
-Select **Options → Video → Upscaling Type → MetalFX**. The mod automatically selects **TAA**, sets **Upscaling Sharpness to 0**, and locks both controls while MetalFX is active. The name and description are supplied by a localization mod with all 15 game languages. Chinese upscaling labels and help text are also corrected. The injection uses a Steam launch option; it does not modify the game bundle or saves.
+### Before installing
 
-Current reference test: Apple M4 Pro, macOS 27, native arm64 Steam build **4.1.1.7398727**. All four MetalFX tiers and native TAA were measured in the same real save at 3456 × 2234, High preset, with the 10 FPS cap disabled and AC power connected. See [validation details](docs/VALIDATION.md) for coverage and limits.
+- Apple Silicon, macOS 26 or newer, Metal 4 temporal scaling support and an HDR-capable display. The launcher requests HDR. Only HDR was tested.
+- Native Steam game **4.1.1.7854485** (App ID 1086940), with one matching game installation and a single eligible Steam account. The launcher checks the original executable’s SHA-256 and version. Other game builds, Windows, CrossOver and GOG are unsupported.
+- Launch the original game once. Set CAS and upscaling sharpness to zero, disable sharpening and select **Borderless Window**. Keep display sync on with triple buffering when testing adaptive presentation. Quit both the game and Steam completely.
+- Moving from the older .pkg or .pak version? Use its own uninstaller first. Keep a copy of any custom launch options. This installer accepts an empty or missing option, `-NoLauncher YES`, or `-NoLauncher YES -continueGame`. It refuses other wrappers, an old BG3MetalFX.pak and unmanaged installs.
+- This unofficial build is ad-hoc signed and has no Apple notarization. Review scripts before running them. Use a normal user account. No sudo, Python or Xcode is needed to install.
 
-<p align="center">
-  <img src="docs/images/settings-metalfx-zh.png" alt="BG3 video settings showing MetalFX and its Chinese description" width="900">
-  <br>
-  <em>MetalFX in the game's own video settings, with the localized description.</em>
-</p>
-
-<p align="center">
-  <img src="docs/images/ingame-metalfx-performance.png" alt="A real BG3 save rendered using MetalFX Temporal Performance mode" width="900">
-  <br>
-  <em>Performance mode in a real save: 1175 × 759 reconstructed to 3456 × 2234.</em>
-</p>
-
-> **Note:** The installer contains fixes only. You must own Baldur's Gate 3 on Steam; this repository does not include or distribute the game.
-
-## Requirements
-
-- Apple Silicon Mac (arm64), macOS 13 or later, with MetalFX Temporal support. Only the reference machine above has been tested.
-- The native macOS Steam release of Baldur's Gate 3, build 4.1.1.7398727.
-- Launch the game at least once to create its Steam and player profiles, then quit **both the game and Steam** before installing or uninstalling.
-- MetalFX uses the game's TAA stage and camera jitter. TAA is applied automatically; no manual anti-aliasing setup is needed.
-
-## One-click install
-
-Download **`BG3-MetalFX-arm64.pkg`** from [GitHub Releases](https://github.com/noahhhi/BG3-MetalFX-macOS-support/releases/latest) and double-click it. The installer places the injector, launcher and uninstaller in `~/Library/Application Support/BG3MetalFX/`, installs `BG3MetalFX.pak` in the user Mods directory, registers the mod in existing player profiles, and updates only BG3's Steam launch option.
-
-Start Steam again, launch the game as usual, and choose **MetalFX**. TAA and zero upscaling sharpness are enforced automatically. When loading an existing save, the game may ask you to enable the newly added BG3MetalFX mod. The localization mod contains no gameplay changes.
-
-The ZIP is a portable fallback: extract **`BG3-MetalFX-arm64.zip`**, then double-click **`Install BG3 MetalFX.command`** or run `bash install.sh` from the extracted folder. The same native installer handles both methods; users do not need Python, CMake or Xcode.
-
-The installer preserves existing launch arguments and other mods. Invalid configuration files stop installation before changes are applied. A recovery backup is kept in `~/Library/Application Support/BG3MetalFX-backup/`. Keep that backup private; it contains your original configuration.
-
-> [!IMPORTANT]
-> The PKG is unsigned; its binaries are ad-hoc signed. If macOS blocks installation, allow it under **System Settings → Privacy & Security**. You do not need to disable Gatekeeper or reduce system security.
-
-If the PKG reports an installation failure, this command creates `BG3MF-install-log.txt` on your Desktop. Review it before attaching it to a [GitHub issue](https://github.com/noahhhi/BG3-MetalFX-macOS-support/issues).
+### Install
 
 ```sh
-/usr/bin/grep -iE 'BG3 MetalFX|bg3mf|postinstall|error' /var/log/install.log | /usr/bin/tail -n 200 > "$HOME/Desktop/BG3MF-install-log.txt"
+curl -qfsSL https://github.com/noahhhi/BG3-MetalFX-macOS-support/releases/download/v1.1.0/install.sh | /bin/sh
 ```
 
-## Render scale per mode
+The script verifies the pinned ZIP digest before extracting it and checks the package files and code signatures. Start Steam and click **Play** in your library. The mod skips the Larian launcher and retains the supported continue-game option if it was already present. To check the download without installing, replace `/bin/sh` after the pipe with `/bin/sh -s -- --verify`.
 
-| Upscaling Mode | Render scale per axis | Upscale factor | Observed input at 3456 × 2234 |
-|---|---|---|---|
-| Ultra Quality | ~67% | 1.5× | 2304 × 1489 |
-| Quality | ~59% | 1.7× | 2032 × 1314 |
-| Balanced | 50% | 2.0× | 1728 × 1117 |
-| Performance | ~34% | 2.94× | 1175 × 759 |
-
-These are the mod's chosen ratios, one tier lower than BG3's stock FSR 1.0 ratios. Actual dimensions are rounded by the game. If a video-setting change does not rebuild the render targets, restart the game.
-
-With Upscaling Type set to **Off**, the game uses its original rendering and anti-aliasing. The anti-aliasing selector becomes editable again; **TAA** gives a native-resolution TAA baseline.
-
-## How it works
-
-- A small Steam wrapper adds the injector through `DYLD_INSERT_LIBRARIES`, preserving Steam's own overlay injection and existing launch arguments.
-- At the TAA render stage, MetalFX reads the unfiltered current HDR color, motion vectors, device depth converted to R32Float, and jitter. The temporal scaler runs after that render encoder ends.
-- At EASU, a compute kernel compresses the reconstructed HDR color into the game's existing intermediate texture. This executes inside the original compute encoder, before the unchanged RCAS sharpening/inverse-compression pass and later consumers. The stock low-resolution TAA remains for other consumers, but its filtered output is not fed into MetalFX.
-- The FSR quality-ratio table and native option policy are changed in process memory after checking mapped addresses and original values/instructions. The policy applies TAA and zero upscaling sharpness on startup and mode changes, and uses the game's own disabled-control notifications. Nothing is patched on disk.
-- A standard LSPK v18 mod contains name/description XML overrides for all 15 languages, plus corrected Simplified and Traditional Chinese upscaling labels and help, following [Larian's localization format](https://docs.baldursgate3.game/index.php?title=Adding_Localisation).
-
-## Uninstall
-
-Quit the game and Steam, then run `uninstall.sh` from the ZIP or the standalone Release asset:
+**Manual installation.** From the [Release](https://github.com/noahhhi/BG3-MetalFX-macOS-support/releases/tag/v1.1.0), save `BG3-MetalFX-v1.1.0-arm64.zip` and `SHA256SUMS.txt` together. Open Terminal in that directory and run these steps. Stop if verification fails.
 
 ```sh
-bash ~/Downloads/uninstall.sh
+grep '  BG3-MetalFX-v1.1.0-arm64.zip$' SHA256SUMS.txt | shasum -a 256 -c - &&
+ditto -x -k BG3-MetalFX-v1.1.0-arm64.zip . &&
+cd BG3-MetalFX-v1.1.0-arm64 &&
+/bin/sh ./install.sh
 ```
 
-It removes the injector and localization PAK, removes only BG3MetalFX's mod registrations, and restores the previous BG3 launch option when it still matches the installed value. Other games' launch options, other mods and later unrelated configuration changes are retained. If you edited BG3's launch option after installation, the uninstaller asks you to remove the wrapper first rather than overwriting your edits. Saves and the recovery backup are retained.
+### Playing
 
-## Known limitations
+| Setting | Input per axis | Behavior |
+| --- | ---: | --- |
+| Ultra Quality | 76.9% | 1.30× |
+| Quality | 66.7% | 1.50× |
+| Balanced | 58.8% | 1.70× |
+| Performance | 50% | 2.00× |
+| Custom | 34–100% | Integer slider. The minimum depends on device limits and dimensions. |
 
-- v1.0.0 had a black-screen defect and a localization-loading defect. Use v1.0.1 or later.
-- This is an experimental hook for the specific native game build above. Other game builds, Intel/Rosetta, HDR output, split-screen, multiplayer and every possible scene/effect have not been validated.
-- TAA is forced on while MetalFX is active. Its unfiltered input feeds MetalFX; the TAA-filtered output does not. The mod does not add frame generation or an achievement-enabling patch. BG3's usual mod/profile rules apply.
-- Temporal history resets when returning from native rendering, on scaler size/format changes and GPU errors. There is no explicit game camera-cut/reset integration; transient trails or softening can occur around scene cuts or disocclusions.
-- Visible brightness/color differences from native TAA remain in the tested scene; general image-quality parity is not established.
-- Performance depends on the scene, settings and frame cap. See the [current validation status](docs/VALIDATION.md); older capped-load measurements are preserved in the versioned report and must not be converted into FPS gains.
-- The Simplified Chinese interface was checked live; remaining translations are packaged and structurally checked, not individually tested in the game.
+The slider rounds preset labels. Quality shows 67 while keeping the preset’s exact 1.50× scale. Lower scales trade detail for speed. **⌥⌘M** toggles an optional panel with the percentage and actual render dimensions. **⌥⌘[ / ⌥⌘]** change the scale by one point. The additional panel uses Chinese text. The in-game controls include English and Simplified Chinese strings.
 
-## Building from source
+MetalFX uses and locks the engine’s TAA path. Selecting **Off** returns control to the previous AA option. Custom ratios and AA history are session-local. Normal in-game settings can still be saved by BG3. The renderer corrects texture sampling for the actual input ratio, handles hair coverage in temporal history, and suppresses extra sharpening. It leaves the user’s frame limit alone.
 
-On Apple Silicon with CMake, Python 3 and Apple's command-line build tools:
+**Display fit.** At startup, the mod checks the chosen display’s safe area and modes. On a notched built-in display it chooses a full-width area below the camera and aligns the Metal view and input coordinates. Other displays use their current full dimensions, including ultrawide and portrait modes. No desktop display mode or refresh rate is changed. Restart after moving to a different display. Close overlays while testing Direct to Display.
+
+### Results and limits
+
+On an M4 Pro MacBook Pro with the 3456 × 2234 internal display, the game used **3456 × 2160** below the camera. The Steam Quality test averaged **42.76 FPS** with a **2.03 ms** frame-interval standard deviation. In a separate Instruments trace, all **303** attributed surfaces went direct to display and all **306** swaps aligned with VSync. Performance averaged **56.04 and 57.37 FPS** in two windows. These are single-scene results. No universal frame rate, native-quality equivalence or absence of tearing is guaranteed. No high-speed camera or optical measurements were used. MacBook Air and external displays still need physical validation. [Full method and exceptions](https://github.com/noahhhi/BG3-MetalFX-macOS-support/blob/v1.1.0/docs/validation.md)
+
+### Uninstall or repair
+
+Quit the game and Steam first. Use the following command, or run `/bin/sh ./uninstall.sh` inside the extracted ZIP.
 
 ```sh
-cmake -S src -B src/build -DCMAKE_OSX_ARCHITECTURES=arm64
-cmake --build src/build
-bash scripts/build_pkg.sh
+curl -qfsSL https://github.com/noahhhi/BG3-MetalFX-macOS-support/releases/download/v1.1.0/uninstall.sh | /bin/sh
 ```
 
-The build produces a PKG, a portable ZIP, `uninstall.sh` and `SHA256SUMS.txt` in `dist/`. Shader regression tests also require Apple's Metal compiler tools. See [validation details](docs/VALIDATION.md) for test commands.
+The installer keeps a SHA-256-verified private backup of Steam’s local configuration in `~/Library/Application Support/BG3MetalFX/SteamBackups`. Keep these files private. It changes only BG3’s launch option and installs the native runtime in the adjacent `SteamPlayer` folder. Uninstall restores the managed launch option and removes the managed runtime, leaving backups, unrelated Steam settings, the game bundle and saves intact. It does not undo changes made inside the game.
 
-## License and credits
+- **Game updated or Play does nothing.** Run `./bg3-installer status` from the extracted package. For startup diagnostics run `./runtime/bg3-metalfx --dry-run`. Re-run install to repair a missing managed file or reset option on a supported build. For a new executable hash, uninstall and wait for a matching release.
+- **Sharpening check failed.** Use the original game to set sharpening and upscaling sharpness to zero and disable CAS. The launcher expects zero CASEnabled and CASSharpness in graphicSettings.lsx. UpscaleSharpness may be absent or zero.
+- **Steam option conflict.** Back up current options and resolve the conflict before retrying. Avoid replacing the entire Steam configuration with an old snapshot.
+- **macOS blocks the download.** Check the hash and provenance. Follow Apple’s guidance on [opening apps safely](https://support.apple.com/en-us/102445). Do not disable system protections.
 
-This project is released under the [MIT License](LICENSE). *Baldur's Gate 3* is a game by Larian Studios; MetalFX is provided by Apple. The localization package writer follows the format documented by [Norbyte's LSLib](https://github.com/Norbyte/lslib). This is an unofficial compatibility tool and distributes no game assets.
+### Why a native package?
+
+A .pak can carry game data and localization. MetalFX requires access to render targets, motion, depth and jitter, plus native control of Metal presentation. A data package alone cannot provide those hooks. This release ships a native launcher and dynamic library, including menu changes and translations. It needs no Mod Manager entry or game binary patch on disk. Steam Overlay and other injection tools are not validated together.
+
+The [project license](LICENSE) is MITNC-1.0. Portions of the native code are derived from [AndrewTriesToCode/bg3mfx](https://github.com/AndrewTriesToCode/bg3mfx) under its [MIT license](https://github.com/noahhhi/BG3-MetalFX-macOS-support/blob/v1.1.0/runtime-src/upstream/LICENSE). This independent mod contains no game assets. *Baldur’s Gate 3* belongs to Larian Studios. MetalFX is Apple technology.

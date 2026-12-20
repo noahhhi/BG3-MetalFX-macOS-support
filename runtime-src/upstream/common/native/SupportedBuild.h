@@ -1,0 +1,549 @@
+#pragma once
+// The upstream Steam executable definitions. The player verifies
+// one supported release before launch and checks the UUID at startup.
+//
+// BG3MFX_SUPPORTED_BUILDS lists each supported build's version, universal
+// executable SHA-256 and ARM64 runtime UUID, newest first. The upstream registry
+// accepts any of them; the runtime picks the build whose UUID the running
+// executable carries (BG3MFXBuild::Select) and installs its native features
+// from that build's values (BG3MFXBuild::Active). Each build's values are in
+// builds/<version>.h. Everything else here (object layouts, our own patch
+// words, island reservations) is shared by every supported build: move a
+// value into Build when a build needs a different one.
+#define BG3MFX_SUPPORTED_BUILDS(X) \
+    X("4.1.1.7854485", "043b073a3586bbf806da0dc2bee53a582f8c18306dedbba1221a14eef836cd59", "C3C09FA4-EDA7-31AB-9165-9EFD0288CBB6") \
+    X("4.1.1.7631656", "d81e0420d9158e6e58c55af62e8490366768d7376a92868d3bf55d05d561519b", "3B6F6492-114E-3EA2-BC64-DFDDBD361434")
+// "4.1.1.7854485, 4.1.1.7631656": every supported version, for messages.
+#define BG3MFX_SUPPORTED_VERSION_ITEM(version, sha256, uuid) ", " version
+#define BG3MFX_SUPPORTED_VERSIONS (&(BG3MFX_SUPPORTED_BUILDS(BG3MFX_SUPPORTED_VERSION_ITEM))[2])
+
+#ifdef __cplusplus
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <strings.h>
+namespace BG3MFXBuild {
+// Addresses are unslid ARM64 virtual addresses; callers add the validated
+// image slide. Installers keep their instruction and shape guards: a value
+// here says where to look, the guard checks what is there.
+inline constexpr uintptr_t ImageBase = 0x100000000;
+inline constexpr uintptr_t HeaderPadding = 0x100004000;
+
+// CAS sharpening (src/features/metalfx/cas-sharpening/). ls::PostProcessStep_CAS::
+// UpdateIsRenderingInternal is `adrp x8, settings page; ldr x8, [x8, #0x118]; if
+// settings+0xa1 (CAS enabled) is clear, the step is off; else the step is on
+// only while settings+0x97 (the upscaling type) < 1, Off`. The hook replaces
+// the function at its second instruction (`ldr x8, [x8, #0x118]`, which can move
+// to an island) and writes the step's rendering byte itself.
+namespace CASRendering {
+inline constexpr size_t SettingsCASEnabled = 0xa1, SettingsUpscalingType = 0x97, StepIsRendering = 0x18;
+// Video options: the CAS tick box (id 105) and sharpness slider (id 106).
+inline constexpr uint16_t TickBoxID = 105, SliderID = 106;
+// VideoOptionsManager::ApplyTickBox stores the CAS tick (manager +0x101, which
+// PublishSettings copies to settings +0xa1) only when the native upscaling type
+// (+0xf7) is not 1 to 3, else it drops a ticked box: its `b.lo` skips the store
+// and becomes a nop. (Its anti-aliasing check never applies: TAA is value 2.)
+// rf::GraphicSettings::SetResolutionUpscaleFSR1 (Menu SetQuality) always
+// clears CAS (+0xa1), so metalfx puts the player's choice back after it.
+inline constexpr uint32_t ApplyTickBoxTypeCheckPatched = 0xd503201f;
+}
+namespace ScriptFixes::Layout {
+// ls::FileReader: loaded flag (u8), data, size (u64). For a packaged file the
+// data can be the FileManager's own copy, shared by every reader.
+inline constexpr size_t ReaderLoaded = 0x00, ReaderData = 0x08, ReaderSize = 0x18;
+// ls::Path is an ls::STDString: when byte 15 is negative, a pointer at 0 and
+// a u32 length at 8; otherwise the characters inline, length in byte 15.
+inline constexpr size_t StringLong = 0x0f, StringLength = 0x08;
+}
+// draw-distance (src/features/improved-draw-distance/): ls::GlobalSwitches::Reset sets
+// the size cull's full-strength distance, one per Detail Distance value, at
+// switches +0x80/+0x84/+0x88. +0x80 is the last float of the 16-byte constant
+// `ldr q0` loads for +0x74 (its first three floats are the size thresholds);
+// +0x84/+0x88 come from `mov w9, #0x42480000` (50.0) and `dup.2s v0, w9`.
+// Nothing else reads that constant.
+namespace ImprovedDrawDistance {
+inline constexpr size_t ResetConstantDistanceWord = 3;
+}
+// SSAO blur fix (src/features/ssao-blur-fix/): rf::RendererCommandBuffer::
+// CompareSetAndBindConstantBuffer<ls::sb::PPSAO_Blur::blur>.
+// A changed value goes to the DynamicCB's next ring slot at once (counter
+// +0x28, slots at +0x00). With unified memory it then records op 0x08 with
+// the DynamicCB itself, and replay binds the slot of the counter at replay:
+// the frame's last write, the vertical direction, for both blur passes
+// Bind is that branch, from its
+// AddCommand setup to its `b` to the tail: `mov w21, #0x8` (the op) and
+// `str x20, [x0, #0x8]` (the record's buffer) are patched to op 0x07 and a
+// call to BindIsland, which stores the slot just written: ldr w9, [x20,
+// #0x28]; and w9, w9, #0x3; ldr x9, [x20, w9, uxtw #3]; str x9, [x0, #0x8];
+// ret. The function saved x30, and x9 is free there.
+namespace SSAOBlur {
+inline constexpr size_t OpWord = 1, BufferWord = 5;
+inline constexpr uint32_t OpPatched = 0x528000f5; // mov w21, #0x7
+inline constexpr uint32_t BindIsland[] = {0xb9402a89, 0x12000529, 0xf8695a89, 0xf9000409, 0xd65f03c0};
+}
+// Ultra Performance's render scale (src/features/metalfx/ultra-performance/). BG3's
+// FSR resolution code reads render scale = Table[quality] (four floats: 1.3, 1.5,
+// 1.7, 2.0) inline in rf::RenderFrame::Resize, BaseApp::InitAPI and
+// ls::PostProcessStep_FSR::ExecuteWTKernel, after `cmp quality, #3` sends any
+// higher quality to scale 1.0 (the kernel's constant is the table value x 8,
+// and 8 above 3). Each site is patched to compare against 4 and to load the
+// table through a pointer in an island (adrp x9, island page; ldr x9, [x9,
+// slot]) in place of adrp x9, table page; add x9, x9, table offset.
+namespace RenderScale {
+struct Compare { uintptr_t address; uint32_t original, patched; };
+struct Load { uintptr_t address; uint32_t adrp; }; // the adrp x9; the next word is the add
+}
+
+// View stage lists (src/features/custom-render-stages/). BaseApp::
+// InitFrameStages(view) passes fixed packs of AppStageType codes, one virtual
+// call each, to BaseApp::InitFrameStages(view, Span); App's vtable (the only
+// subclass) holds both. Packs are function-local statics in __TEXT,__const.
+namespace CustomRenderStages {
+// Stage methods features can override: the stage class's vtable entry (vtable
+// + 0x10 + slot * 8) and BG3's method in it. Slots count from the address
+// point of ls::RenderStage's primary vtable.
+struct StageMethodSlot { uint8_t type, slot; uintptr_t entry, method; };
+}
+namespace CustomRenderStages::Layout {
+// BaseApp's default ("default") and Fullscreen views; a view's RenderFrame,
+// whose +0x38 (RenderFrameDesc +0x28) is set for offscreen frames.
+inline constexpr size_t AppDefaultView = 0x88;
+inline constexpr size_t AppFullscreenView = 0x90;
+inline constexpr size_t ViewFrame = 0x8;
+inline constexpr size_t FrameOffscreen = 0x38;
+}
+// A pipeline record (0x2b, 0x88 bytes): the rf::PrepareDrawData that
+// SetPipelineState builds from an rf::PipelineState, from record +0x08.
+// MetalRenderer::PrepareDraw copies it into the renderer's pending state:
+// the program (BG3's ShaderID, pending +0x20e0), the depth-stencil state
+// handle (+0x20f8), the stencil reference (u32, +0x2104), the rasterizer
+// state pointer (+0x20e8) and the blend state handle (+0x20f0). AcquirePass
+// builds the Metal pipeline from the program and the blend state, which are
+// in its cache key; the depth-stencil state and rasterizer are encoder state.
+// +0x80 is the PipelineState's descriptor hash.
+namespace PipelineRecord {
+inline constexpr uint8_t Op = 0x2b;
+inline constexpr size_t Bytes = 0x88;
+inline constexpr size_t Program = 0x08, DepthState = 0x10, StencilRef = 0x18, Rasterizer = 0x20, Blend = 0x28;
+}
+
+// Custom pipeline bundles (src/features/custom-pipeline-bundles/). BG3 calls
+// a program a shader (ShaderID, CreateShader); its pieces of a pipeline are
+// made by the functions in Build::CustomPipelineBundles. ls::Path::Path is
+// called as RenderStage::LoadEngineShader calls it, with root 1 and
+// *DefaultShaderPath.
+namespace CustomPipelineBundles {
+inline constexpr int EngineShaderRoot = 1;
+}
+// improved-display: entry hooks on two functions and one patched instruction.
+// The calibration's first phase `mov w8, #1` becomes `mov w8, #2`.
+namespace ImprovedDisplay {
+inline constexpr uint32_t CalibrationFirstPhasePatched = 0x52800048;  // mov w8, #2
+}
+namespace ImprovedDisplay::Layout {
+// GraphicSettings (Temporal Settings): HDR paper white (float, nits), which
+// PostProcessStep_ComputeLUTs applies to the display LUT's output (x / 100).
+inline constexpr size_t SettingsPaperWhite = 0x80;
+// GameRenderView: the state-changed flag (u8) Update consumes.
+inline constexpr size_t RenderViewStateChanged = 0x2b78;
+}
+namespace CustomPipelineBundles::Layout {
+// s_Data's GPU device, and its ObjectContainers: each with entry pages, salt
+// pages and entries per page, at +0x00, +0x08 and +0x10.
+inline constexpr size_t DataDevice = 0x2128;
+inline constexpr size_t Programs = 0x08, BlendStates = 0x1e8, DepthStates = 0x278;
+inline constexpr size_t Pages = 0x00, Salts = 0x08, PageSize = 0x10;
+inline constexpr size_t CoreLibrary = 0x840;                     // Core.metallib; +0x848 Materials.metallib
+// A program's entry and its stage functions; +0x28 is a third stage,
+// presumably compute.
+inline constexpr size_t ProgramBytes = 0x50, Vertex = 0x18, Fragment = 0x20;
+// Blend and depth-stencil entries: 16 bytes, the entry's own handle at +0x08.
+// A depth-stencil entry holds its id<MTLDepthStencilState> at +0x00; a blend
+// entry its seven bytes (Metal makes blending part of the pipeline).
+inline constexpr size_t StateBytes = 0x10;
+// ls::Path: 16 bytes, an ls::STDString. Byte +0x0f negative:
+// heap text at +0x00, length u32 at +0x08; otherwise inline text, length in
+// byte +0x0f (ResourceManager::InstantiateShader reads it so).
+inline constexpr size_t PathBytes = 0x10, PathHeapLength = 0x08, PathInlineLength = 0x0f;
+}
+
+// Improved shadows (src/features/improved-shadows/ShadowMask.mm): ls::CascadedShadowMaskStage's
+// kernel records into the list embedded at List. It picks this frame's
+// program from the table into Current, begins its render pass and subpass
+// (BeginRenderSubPass resets MetalRenderer's highest bound slots, not its
+// texture table), binds fragment textures 0-5 and 36, and draws.
+// GetTextureSRV(out, sceneGraph, hash, -1, 0) is called as the kernel calls
+// it; SetTextureSafe(list, sb::Binding by value, info*) records a texture
+// bind, or binds it at once when the list's byte +0x82 is set, and binds
+// GlobalRenderResources' transparent default texture for a texture it
+// doesn't know (null included). Load gets its programs with
+// ShaderManager::GetShader by name; Unload calls RemoveShader on each.
+namespace Shadows {
+inline constexpr uint8_t StageType = 0x03;
+inline constexpr uint32_t GBuffer0 = 0x4c0d1b61;               // view-space normal, RG16Float
+}
+namespace Shadows::Layout {
+// Load's 12 programs: 3 quality rows (PCSS 2048, PCSS 1024, PCF 1024) of
+// 1-4 cascades. The kernel copies one to Current.
+inline constexpr size_t Programs = 0x2198, Current = 0x2190;
+// RenderStage::StartRecording schedules the kernel only when
+// this byte is set; otherwise it calls Cancel without beginning the list.
+inline constexpr size_t RecordingEnabled = 0x18;
+inline constexpr size_t SceneGraphOwner = 0x10;
+inline constexpr size_t List = 0x30;
+}
+
+namespace Menu::Layout {
+inline constexpr size_t Items = 0x30;
+inline constexpr size_t ItemCount = 0x3c;
+inline constexpr size_t ItemID = 0x88;
+inline constexpr size_t CheckboxValue = 0xa8;
+// A tick box's value observers (called with the new bool) and their count.
+inline constexpr size_t CheckboxObservers = 0x98, CheckboxObserverCount = 0xa4;
+inline constexpr size_t ItemEnabled = 0x2c;
+inline constexpr size_t EnabledObservers = 0x78;
+inline constexpr size_t EnabledObserverCount = 0x84;
+inline constexpr size_t ObserverStride = 0x48;
+inline constexpr size_t ComboCount = 0x9c;
+inline constexpr size_t ComboItems = 0x90;
+inline constexpr size_t ComboItemStride = 0x24;
+inline constexpr size_t ComboItemValue = 0x20;
+// RefreshUIUpscaleMode notifies these (no argument) after rebuilding a combo's items.
+inline constexpr size_t ComboItemsObservers = 0xa8;
+inline constexpr size_t ComboItemsObserverCount = 0xb4;
+inline constexpr size_t ComboSelection = 0xd0;
+inline constexpr size_t SelectionCallback = 0x38;
+inline constexpr size_t SelectionObservers = 0xc0;
+inline constexpr size_t SelectionObserverCount = 0xcc;
+inline constexpr size_t NativeUpscalingType = 0xf7;
+inline constexpr size_t NativeQuality = 0xf8;
+// Upscaling Sharpness (slider 101): the manager's FSR RCAS sharpness (0-1),
+// which SetResolutionUpscaleFSR1 resets to 0.8 whenever the quality changes,
+// and the slider's displayed value (0-100) with its value observers.
+inline constexpr size_t UpscaleSharpness = 0xfc;
+inline constexpr size_t SliderValue = 0xb8;
+inline constexpr size_t SliderObservers = 0xa8;
+inline constexpr size_t SliderObserverCount = 0xb4;
+inline constexpr size_t SettingsStorage = 0x60;
+// VSync (SettingsStorage + 0x28): ApplyComboBox of combo 82 writes the halfword
+// 0 (Off), 0x0001 (Double) or 0x0101 (Triple, +0x89).
+inline constexpr size_t VSync = 0x88;
+// PublishSettings(manager, bool) copies the storage's first 0xa8 bytes (two
+// ls::STDStrings at +0x60 and +0x70 by copy construction) and reads +0x131.
+inline constexpr size_t PublishedSettingsBytes = 0xa8, PublishedManagerBytes = 0x140;
+inline constexpr size_t CallbackManager = 0x18;
+inline constexpr size_t CapturedManager = 0x50;
+inline constexpr size_t ItemType = 8, VTable = 0, ObserverContext = 8, TranslationMap = 8;
+inline constexpr size_t InitSlot = 4, ApplyComboSlot = 7;
+}
+
+namespace Temporal::Layout {
+inline constexpr size_t ViewStages = 0x20;
+inline constexpr size_t ViewStageCount = 0x2c;
+inline constexpr size_t Enabled = 0x18;
+inline constexpr size_t StageSteps = 0x2150;
+inline constexpr size_t StageStepCount = 0x215c;
+inline constexpr size_t ViewFrame = 0x2050;
+inline constexpr size_t ViewCamera = 0x21d8;
+inline constexpr size_t ViewSize = 0x2180;
+inline constexpr size_t CameraUnjittered = 0xa;
+inline constexpr size_t SettingsQuality = 0x98;
+// Menu::SetQuality resets it to 0.8 when the quality changes.
+inline constexpr size_t SettingsSharpness = 0x9c;
+// Video options, live: the refresh rate (int32 numerator, denominator), VSync
+// (+0x28) with triple buffering (+0x29), and the frame cap's toggle (byte) and
+// frames per second (uint16).
+inline constexpr size_t SettingsRefreshNumerator = 0x18, SettingsRefreshDenominator = 0x1c;
+inline constexpr size_t SettingsVSync = 0x28;
+inline constexpr size_t SettingsFrameCapEnabled = 0x5b, SettingsFrameCap = 0x5c;
+inline constexpr size_t ClassifierMethodSlot = 0x10;
+inline constexpr size_t VTable = 0, FrameIndex = 8, FrameIndexOffset = 12;
+inline constexpr size_t JitterIslandStride = 64;
+}
+
+namespace ThreadIdling::Layout {
+// GameClock: CapFrame measures elapsed time from ClockStart (mach ticks), valid
+// once ClockStarted is set; at its idle yield x19 is the clock and x27 the wait
+// target in us from ClockStart.
+inline constexpr size_t ClockStart = 0x8, ClockStarted = 0x10;
+}
+
+// rf::metal::MetalRenderer: an os_unfair_lock guarding the bump offset into the
+// frame's uniform buffer (BufferBytes each, four in a ring; with unified memory
+// the GPU reads it directly). SetupEngineParameters reaches the renderer at
+// SetupRenderer past the object it loads.
+namespace UniformSlices::Layout {
+inline constexpr size_t Lock = 0x8, Offset = 0x2090, SetupRenderer = 0x1f0;
+inline constexpr uint64_t BufferBytes = 0x1500000;
+}
+
+// Reserved half-open ranges relative to HeaderPadding. Validate every island
+// against its own zero bytes before patching, in addition to these overlap checks.
+struct Island { size_t offset, bytes; };
+namespace Islands {
+inline constexpr Island Temporal{0x000, 3 * 64};
+inline constexpr Island Lua{0x700, 32};
+inline constexpr Island ThreadIdle{0x9c0, 32};
+inline constexpr Island UniformSlices{0xa00, 64};
+inline constexpr Island RenderScale{0xa40, 8};
+inline constexpr Island SSAOBlur{0xac0, 24};
+inline constexpr Island CustomPipelineBundles{0xad8, 2 * 24};
+inline constexpr Island ImprovedDisplay{0xb08, 2 * 24};
+inline constexpr Island ScriptFixes{0xb38, 2 * 24};
+inline constexpr Island CASRendering{0xb68, 24};
+inline constexpr Island All[] = {Temporal, Lua, ThreadIdle, UniformSlices, RenderScale, SSAOBlur, CustomPipelineBundles, ImprovedDisplay, ScriptFixes, CASRendering};
+constexpr bool valid(const Island *ranges, size_t count) {
+    for (size_t i=0; i<count; ++i) {
+        const Island current = ranges[i];
+        if (!current.bytes || current.offset % 4 || current.bytes % 4 ||
+            current.offset > 0x4000 || current.bytes > 0x4000 - current.offset) return false;
+        for (size_t j=0; j<i; ++j)
+            if (current.offset < ranges[j].offset + ranges[j].bytes && ranges[j].offset < current.offset + current.bytes) return false;
+    }
+    return true;
+}
+static_assert(valid(All,sizeof(All)/sizeof(All[0])), "Native branch-island reservations must be aligned, disjoint, and within header padding");
+}
+
+// One supported build's values: where BG3's code and data are, and the
+// original instructions and data each installer checks before patching.
+// builds/<version>.h fills one with Set, which rejects a list of the wrong
+// length at compile time.
+struct Build {
+    const char *Version, *SHA256, *ARM64UUID;
+    // The executable's load-command bytes: the header padding (and the
+    // islands in it) follows them.
+    uint32_t HeaderCommandBytes;
+    struct MenuSites {
+        uintptr_t ResolveText, SetQuality, RefreshQuality, PublishSettings, TranslationRepository, MakeHandle,
+            AddTranslatedString, MakeText, DestroyHandle, DestroyText, AppendComboValue, AddTickBox;
+        // OptionManagerBase::AddComboBoxOption(id, name, description): returns the
+        // combo, filled with ComboBoxManager::AddComboItem (AppendComboValue).
+        uintptr_t AddCombo;
+        // OptionManagerBase::AddSliderOption(id, name, description, value, min, max,
+        // bool): Max Frame Rate (id 0x54) passes 10, 240 and true.
+        uintptr_t AddSlider;
+        // VideoOptionsManager's vtable, and its InitOptions and ApplyComboBox.
+        uintptr_t Callbacks, Init, ApplyCombo;
+    } Menu;
+    struct TemporalSites {
+        uintptr_t PostProcessStageVTable, FSRStepVTable, Settings;
+        // The jitter sampling loads (`ldr q<n>, [x9, #0x...]`) and their words.
+        uintptr_t ProjectionLoad, CameraLoad, VelocityLoad;
+        uint32_t ProjectionLoadOriginal, CameraLoadOriginal, VelocityLoadOriginal;
+        uintptr_t PostProcessMethod;
+    } Temporal;
+    struct CASRenderingSites {
+        // UpdateIsRenderingInternal's second instruction, `ldr x8, [x8, #0x118]`.
+        uintptr_t UpdateIsRendering;
+        uint32_t UpdateIsRenderingFirst;
+        // ApplyTickBox's upscaling-type `b.lo`.
+        uintptr_t ApplyTickBoxTypeCheck;
+        uint32_t ApplyTickBoxTypeCheckOriginal;
+    } CASRendering;
+    struct ThreadIdlingSites {
+        // WorkerThreadWorker::DoWork, after a scan finds no job: `ldr x9, [x19,
+        // #0x28]` loads the spin budget in us.
+        uintptr_t WorkerBudget;
+        uint32_t WorkerBudgetLoad;
+        // WorkerThreadScheduler::DoWork, twice: `mov w9, #0x8a87; movk w9, #0x1,
+        // lsl #16`, the 100999 ns yield window.
+        uintptr_t SchedulerWindowFirst, SchedulerWindowSecond;
+        uint32_t SchedulerWindow[2];
+        // GameClock::CapFrame's `bl pthread_yield_np` and its wait target,
+        // `csel x27, x8, xzr, gt`.
+        uintptr_t CapIdleYield, CapTargetSelect;
+        uint32_t CapIdleYieldCall, CapTargetSelectWord;
+    } ThreadIdling;
+    struct UniformSlicesSites {
+        // The uniform allocator inlined in AppliedMaterial::BindMaterialParameters
+        // (14 instructions, then `b BindResume`) and RenderableObject::
+        // SetupEngineParameters (13, falling through to SetupResume), and
+        // MetalRenderer::BeginFrame's reset of the offset (`str q0, [x20,
+        // #0x2090]`).
+        uintptr_t BindAlloc, BindResume, SetupAlloc, SetupResume, FrameReset;
+        uint32_t BindOriginal[14], SetupOriginal[13], FrameResetOriginal;
+    } UniformSlices;
+    struct LuaSites {
+        // `bl _longjmp` in luaD_throw, after `add x0, x8, #0x8; mov w1, #0x1`,
+        // and `bl _setjmp` in luaD_rawrunprotected, after `add x0, x8, #0x8`.
+        uintptr_t LongjmpCall, SetjmpCall;
+        uint32_t LongjmpBefore[2], LongjmpInstruction, SetjmpBefore, SetjmpInstruction;
+    } Lua;
+    struct ScriptFixesSites {
+        // Lua 5.4's lua_load, through which Khonsu compiles every Thoth and
+        // Anubis script, and ls::FileReader::FileReader(Path const&, EType,
+        // EnumFlags) (C1; returns this), through which
+        // (anonymous)::LoadModifiersFromDisk reads AI archetypes: their first
+        // instructions.
+        uintptr_t LuaLoad;
+        uint32_t LuaLoadFirst;
+        uintptr_t FileReaderInit;
+        uint32_t FileReaderInitFirst;
+    } ScriptFixes;
+    // Animation optimizations (src/features/animation-optimizations/): the Granny
+    // 3D runtime, linked unoptimized. Multiply4x3Slot and Multiply4x3TransposeSlot
+    // are the writable granny::ColumnMatrixMultiply4x3Impl and
+    // ColumnMatrixMultiply4x3TransposeImpl pointers, initially the _Generic
+    // functions; the others are functions whose first four instructions are
+    // replaced by a jump through x16 (no branch targets them).
+    struct AnimationSites {
+        uintptr_t Multiply4x3Slot, Multiply4x3Generic, Multiply4x3TransposeSlot, Multiply4x3TransposeGeneric;
+        uintptr_t FullWorldPoseSlot, FullWorldPoseGeneric, CompositeTransposeSlot, CompositeTransposeGeneric;
+        uintptr_t MatrixEqualsQuaternion3x3, CurveExtractKnotValuesD4nK16uC15u, FindKnotU8, FindKnotU16, FindKnotU32;
+        uintptr_t Normalize4, NormalizeWithTest4, QuadraticCoefficients, SampleBSpline2x4n, SampleBSpline2x3;
+        uintptr_t MatrixMultiply3x3, BuildCompositeTransform4x4, BuildIndexedCompositeBufferTransposed;
+        uintptr_t CurveExtractKnotValuesD4nK8uC7u, CurveExtractKnotValuesD3K8uC8u;
+        uint32_t MatrixEqualsQuaternion3x3Entry[4], CurveExtractEntry[4], FindKnotEntry[4], Normalize4Entry[4];
+        uint32_t NormalizeWithTest4Entry[4], QuadraticCoefficientsEntry[4];
+        // SampleBSpline2x4n and SampleBSpline2x3.
+        uint32_t SampleBSplineEntry[4];
+        uint32_t MatrixMultiply3x3Entry[4], BuildCompositeTransform4x4Entry[4];
+        // BuildIndexedCompositeBufferTransposed and CurveExtractKnotValuesD3K8uC8u.
+        uint32_t Frame0x80Entry[4];
+        // CurveExtractKnotValuesD4nK8uC7u, as D4nK16uC15u.
+        uint32_t CurveD4nK8uC7uEntry[4];
+        // granny's quaternion ScaleOffsetTable, which the D4n curve decoders read,
+        // and the identity float table (0..255) they convert values through.
+        uintptr_t ScaleOffsetTable, IdentityTable;
+    } Animation;
+    struct ImprovedDrawDistanceSites {
+        // GlobalSwitches::Reset's 16-byte constant and its `mov w9, #0x42480000`.
+        uintptr_t ResetConstant;
+        uint32_t ResetConstantOriginal[4];
+        uintptr_t ResetDistanceMove;
+        uint32_t ResetDistanceMoveOriginal;
+    } ImprovedDrawDistance;
+    struct SSAOBlurSites {
+        uintptr_t Bind;
+        uint32_t BindOriginal[13];
+    } SSAOBlur;
+    struct RenderScaleSites {
+        uintptr_t Table;
+        float TableOriginal[4];
+        // Resize (b.gt, b.hi), InitAPI (b.gt, b.hi), the FSR kernel (b.hi).
+        RenderScale::Compare Compares[5];
+        // Resize, InitAPI, the FSR kernel.
+        RenderScale::Load Loads[3];
+        uint32_t AddTable; // add x9, x9, #table offset
+    } RenderScale;
+    struct CustomRenderStagesSites {
+        uintptr_t AppInitSlot;    // vtable for App + 0x10 + 0x2c0
+        uintptr_t AppAddSpanSlot; // + 0x2c8
+        uintptr_t AppInit;        // App::InitFrameStages(view)
+        uintptr_t AddSpan;        // BaseApp::InitFrameStages(view, Span)
+        uintptr_t FullScreenPack, ShadowPack, FirstPack, EarlyVtResolvePack, SecondPack, ThirdPack, AdditionalPack;
+        // CascadedShadowMaskStage's Load, Unload and StartRecording (RenderStage's);
+        // DeferredBufferStage's Load, Unload, Submit and StartRecording.
+        CustomRenderStages::StageMethodSlot StageMethods[7];
+    } CustomRenderStages;
+    struct CustomPipelineBundlesSites {
+        // ls::Path::Path<STDString, _StringView>(root, prefix, name) and
+        // ls::Path::~Path(); rf::details::RendererBase::s_DefaultShaderPath and
+        // (anonymous namespace)::s_Data.
+        uintptr_t MakePath, DestroyPath, DefaultShaderPath, RendererData;
+        // rf::DataLoader::CreateShader(Path const&): reads a .bshd and has the device
+        // make a program, uncached. ShaderManager::GetShader calls it for each path
+        // it hasn't cached (the path's string is its cache key).
+        uintptr_t CreateShader;
+        uint32_t CreateShaderFirst;
+        // rf::metal::GPUDevice::CreateDepthState(device, bool depth, bool write,
+        // compare (MTLCompareFunction's values), bool stencil, u8 readMask, u8
+        // writeMask, StencilOpDesc front, StencilOpDesc back).
+        uintptr_t CreateDepthState;
+        uint32_t CreateDepthStateFirst;
+        // rf::metal::GPUDevice::CreateBlendState(device, srcRGB, dstRGB, rgbOp,
+        // writeMask, srcAlpha, dstAlpha, alphaOp): stores the seven bytes in that
+        // order at the entry's +0x00; both bools of the symbol are gone. Blending is
+        // off for the invalid handle and on for any other.
+        uintptr_t CreateBlendState;
+        uint32_t CreateBlendStateFirst;
+        // rf::metal::GPUDevice::CreateRasterizerState(cull, fill, scissor, depthBias,
+        // depthClip): no device; mallocs 16 bytes: cull, fill, 0, scissor, depth
+        // bias, depth clip, then the invalid handle at +0x08. Never freed.
+        uintptr_t CreateRasterizerState;
+        uint32_t CreateRasterizerStateFirst;
+    } CustomPipelineBundles;
+    struct ImprovedDisplaySites {
+        // ampas::init_TsParams(TsParams *out, int hdr, float minNits, float mid,
+        // float maxNits, float, float): the ACES SSTS tone scale. The symbol's
+        // (float x5, int) is the source; the code takes `out` in x0 and `hdr` in w1.
+        uintptr_t InitTsParams;
+        uint32_t InitTsParamsFirst;
+        // ls::GameRenderView::Update(this, GameTime const&), each frame: when its
+        // state-changed flag is set it clears it and calls every stage's
+        // OnStateChanged (rf::StageGroup::OnStateChanged). PostProcessStep_ComputeLUTs's
+        // reads the HDR settings, builds TsParams (HDR: init_TsParams(minNits, 20,
+        // maxNits, 150, HDRGamma, 1)) and rebuilds the display LUT when they changed.
+        uintptr_t RenderViewUpdate;
+        uint32_t RenderViewUpdateFirst;
+        // Noesis::MakePtr<gui::DCHDRCalibration, ...>, the HDR calibration's
+        // constructor: `mov w8, #1` before `str w8, [x19, #0x8c8]`, its first Phase.
+        // OnChangePhase steps it 1 (peak luminance), 2 (paper white and contrast),
+        // 3 (done); DoInit and OnChangePhase select phase 1's pattern with
+        // GraphicSettings+0x8d and phase 2's with +0x8c.
+        uintptr_t CalibrationFirstPhase;
+        uint32_t CalibrationFirstPhaseOriginal; // mov w8, #1
+    } ImprovedDisplay;
+    struct ShadowsSites {
+        uintptr_t GetTextureSRV, SetTextureSafe;
+    } Shadows;
+};
+
+// Copies a list into a fixed array; a list of another length is a compile-time
+// error in a constexpr build.
+template <class T> struct Same { using type = T; };
+template <class T, size_t N> constexpr void Set(T (&out)[N], std::initializer_list<typename Same<T>::type> in) {
+    if (in.size() != N) throw "Set: wrong number of values";
+    size_t i = 0;
+    for (const T &value : in) out[i++] = value;
+}
+}
+
+#include "common/native/builds/4.1.1.7854485.h"
+#include "common/native/builds/4.1.1.7631656.h"
+
+namespace BG3MFXBuild {
+// Every supported build, in BG3MFX_SUPPORTED_BUILDS's order.
+inline constexpr const Build *Builds[] = {&Steam_4_1_1_7854485, &Steam_4_1_1_7631656};
+inline constexpr size_t BuildCount = sizeof Builds / sizeof Builds[0];
+
+namespace Detail {
+constexpr bool same(const char *a, const char *b) {
+    while (*a && *a == *b) ++a, ++b;
+    return *a == *b;
+}
+struct Identity { const char *version, *sha256, *uuid; };
+#define BG3MFX_BUILD_IDENTITY(version, sha256, uuid) Identity{version, sha256, uuid},
+inline constexpr Identity Identities[] = {BG3MFX_SUPPORTED_BUILDS(BG3MFX_BUILD_IDENTITY)};
+#undef BG3MFX_BUILD_IDENTITY
+constexpr bool matchesList() {
+    if (sizeof Identities / sizeof Identities[0] != BuildCount) return false;
+    for (size_t i = 0; i < BuildCount; ++i)
+        if (!same(Builds[i]->Version, Identities[i].version) || !same(Builds[i]->SHA256, Identities[i].sha256) ||
+            !same(Builds[i]->ARM64UUID, Identities[i].uuid))
+            return false;
+    return true;
+}
+static_assert(matchesList(), "Builds must match BG3MFX_SUPPORTED_BUILDS, in order");
+inline const Build *active = nullptr;
+}
+
+inline constexpr const char *SupportedVersions = BG3MFX_SUPPORTED_VERSIONS;
+// The build whose ARM64 UUID is `uuid` (as text, any case), or null.
+inline const Build *Find(const char *uuid) {
+    for (const Build *build : Builds)
+        if (strcasecmp(build->ARM64UUID, uuid) == 0) return build;
+    return nullptr;
+}
+// Root selects the running executable's build before any feature installs.
+inline void Select(const Build *build) { Detail::active = build; }
+// The selected build. Native code runs only after Select; reaching this
+// without one is a bug, so it stops rather than patch with no build.
+inline const Build &Active() {
+    if (!Detail::active) __builtin_trap();
+    return *Detail::active;
+}
+}
+#endif
